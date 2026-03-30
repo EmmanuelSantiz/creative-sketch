@@ -5,10 +5,24 @@ import {
   Dimensions,
   StatusBar,
   Platform,
+  Image,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import Svg, { Path, G, Rect, Circle, Line, Polygon } from 'react-native-svg';
+import Svg, { 
+  Path, 
+  G, 
+  Rect, 
+  Circle, 
+  Line, 
+  Polygon, 
+  Defs, 
+  LinearGradient, 
+  Stop,
+  Filter,
+  FeGaussianBlur,
+  Image as SvgImage,
+} from 'react-native-svg';
 import {
   Gesture,
   GestureDetector,
@@ -19,7 +33,7 @@ import Animated, {
   useAnimatedStyle,
   runOnJS,
 } from 'react-native-reanimated';
-import { useDrawingStore, PathData, BrushType, PathPoint, ShapeType } from '../src/stores/drawingStore';
+import { useDrawingStore, PathData, BrushType, PathPoint, ShapeType, SelectionBox } from '../src/stores/drawingStore';
 import Toolbar from '../src/components/Toolbar';
 import ExportModal from '../src/components/ExportModal';
 import SaveModal from '../src/components/SaveModal';
@@ -29,8 +43,8 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const CANVAS_WIDTH = SCREEN_WIDTH;
 const CANVAS_HEIGHT = SCREEN_HEIGHT - (Platform.OS === 'ios' ? 220 : 180);
 
-// Convert points to SVG path with pressure sensitivity
-const pointsToSvgPath = (points: PathPoint[], pressureSensitive: boolean = false): string => {
+// Convert points to SVG path
+const pointsToSvgPath = (points: PathPoint[]): string => {
   if (points.length === 0) return '';
   if (points.length === 1) {
     return `M ${points[0].x} ${points[0].y} L ${points[0].x} ${points[0].y}`;
@@ -52,19 +66,87 @@ const pointsToSvgPath = (points: PathPoint[], pressureSensitive: boolean = false
   return path;
 };
 
+// Get brush color with effects
+const getBrushColor = (color: string, brushType: BrushType, opacity: number): string => {
+  if (brushType === 'neon') {
+    return color; // Neon uses glow filter
+  }
+  if (brushType === 'watercolor') {
+    // Make watercolor more transparent
+    return color;
+  }
+  return color;
+};
+
 // Calculate stroke width based on pressure
 const getStrokeWidthWithPressure = (baseWidth: number, pressure: number = 1, enabled: boolean = true): number => {
   if (!enabled) return baseWidth;
-  // Pressure affects stroke width: 0.3x to 1.5x of base width
   return baseWidth * (0.3 + pressure * 1.2);
 };
 
-// Render shape based on type
+// Get brush opacity based on type
+const getBrushOpacity = (baseOpacity: number, brushType: BrushType): number => {
+  switch (brushType) {
+    case 'watercolor':
+      return baseOpacity * 0.4;
+    case 'airbrush':
+      return baseOpacity * 0.6;
+    case 'neon':
+      return baseOpacity;
+    default:
+      return baseOpacity;
+  }
+};
+
+// Star shape points generator
+const generateStarPoints = (cx: number, cy: number, outerRadius: number, innerRadius: number, numPoints: number = 5): string => {
+  const points: string[] = [];
+  const angle = Math.PI / numPoints;
+  
+  for (let i = 0; i < numPoints * 2; i++) {
+    const radius = i % 2 === 0 ? outerRadius : innerRadius;
+    const x = cx + radius * Math.sin(i * angle);
+    const y = cy - radius * Math.cos(i * angle);
+    points.push(`${x},${y}`);
+  }
+  
+  return points.join(' ');
+};
+
+// Arrow shape path generator
+const generateArrowPath = (x1: number, y1: number, x2: number, y2: number, headSize: number = 15): string => {
+  const angle = Math.atan2(y2 - y1, x2 - x1);
+  const headAngle = Math.PI / 6;
+  
+  const headX1 = x2 - headSize * Math.cos(angle - headAngle);
+  const headY1 = y2 - headSize * Math.sin(angle - headAngle);
+  const headX2 = x2 - headSize * Math.cos(angle + headAngle);
+  const headY2 = y2 - headSize * Math.sin(angle + headAngle);
+  
+  return `M ${x1} ${y1} L ${x2} ${y2} M ${headX1} ${headY1} L ${x2} ${y2} L ${headX2} ${headY2}`;
+};
+
+// Shape renderer component
 interface ShapeRendererProps {
   pathData: PathData;
 }
 
 const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) => {
+  if (pathData.type === 'image' && pathData.imageBase64) {
+    const start = pathData.points[0];
+    return (
+      <SvgImage
+        x={start.x}
+        y={start.y}
+        width={pathData.width || 200}
+        height={pathData.height || 200}
+        href={`data:image/png;base64,${pathData.imageBase64}`}
+        opacity={pathData.opacity}
+        preserveAspectRatio="xMidYMid meet"
+      />
+    );
+  }
+
   if (pathData.type !== 'shape' || !pathData.shapeType || pathData.points.length < 2) {
     return null;
   }
@@ -74,6 +156,12 @@ const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) =>
   const fillColor = pathData.filled ? pathData.fillColor || pathData.color : 'none';
   const strokeColor = pathData.color;
   const strokeWidth = pathData.strokeWidth;
+  const isSelected = pathData.selected;
+
+  const selectionStyle = isSelected ? {
+    strokeDasharray: '5,5',
+    stroke: '#007AFF',
+  } : {};
 
   switch (pathData.shapeType) {
     case 'rectangle':
@@ -82,16 +170,30 @@ const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) =>
       const rectWidth = Math.abs(end.x - start.x);
       const rectHeight = Math.abs(end.y - start.y);
       return (
-        <Rect
-          x={rectX}
-          y={rectY}
-          width={rectWidth}
-          height={rectHeight}
-          fill={fillColor}
-          stroke={strokeColor}
-          strokeWidth={strokeWidth}
-          opacity={pathData.opacity}
-        />
+        <G>
+          <Rect
+            x={rectX}
+            y={rectY}
+            width={rectWidth}
+            height={rectHeight}
+            fill={fillColor}
+            stroke={strokeColor}
+            strokeWidth={strokeWidth}
+            opacity={pathData.opacity}
+          />
+          {isSelected && (
+            <Rect
+              x={rectX - 2}
+              y={rectY - 2}
+              width={rectWidth + 4}
+              height={rectHeight + 4}
+              fill="none"
+              stroke="#007AFF"
+              strokeWidth={2}
+              strokeDasharray="5,5"
+            />
+          )}
+        </G>
       );
 
     case 'circle':
@@ -101,15 +203,28 @@ const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) =>
       const radiusY = Math.abs(end.y - start.y) / 2;
       const radius = Math.max(radiusX, radiusY);
       return (
-        <Circle
-          cx={centerX}
-          cy={centerY}
-          r={radius}
-          fill={fillColor}
-          stroke={strokeColor}
-          strokeWidth={strokeWidth}
-          opacity={pathData.opacity}
-        />
+        <G>
+          <Circle
+            cx={centerX}
+            cy={centerY}
+            r={radius}
+            fill={fillColor}
+            stroke={strokeColor}
+            strokeWidth={strokeWidth}
+            opacity={pathData.opacity}
+          />
+          {isSelected && (
+            <Circle
+              cx={centerX}
+              cy={centerY}
+              r={radius + 2}
+              fill="none"
+              stroke="#007AFF"
+              strokeWidth={2}
+              strokeDasharray="5,5"
+            />
+          )}
+        </G>
       );
 
     case 'line':
@@ -140,62 +255,167 @@ const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) =>
         />
       );
 
+    case 'star':
+      const starCenterX = (start.x + end.x) / 2;
+      const starCenterY = (start.y + end.y) / 2;
+      const starOuterRadius = Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y)) / 2;
+      const starInnerRadius = starOuterRadius * 0.4;
+      const starPoints = generateStarPoints(starCenterX, starCenterY, starOuterRadius, starInnerRadius);
+      return (
+        <Polygon
+          points={starPoints}
+          fill={fillColor}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeLinejoin="round"
+          opacity={pathData.opacity}
+        />
+      );
+
+    case 'arrow':
+      const arrowPath = generateArrowPath(start.x, start.y, end.x, end.y, strokeWidth * 3);
+      return (
+        <Path
+          d={arrowPath}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+          opacity={pathData.opacity}
+        />
+      );
+
     default:
       return null;
   }
 });
 
-// Optimized path renderer with memoization
+// Path renderer with brush effects
 interface PathRendererProps {
   pathData: PathData;
   pressureSensitivity: boolean;
+  brushSoftness: number;
 }
 
-const PathRenderer: React.FC<PathRendererProps> = React.memo(({ pathData, pressureSensitivity }) => {
-  if (pathData.type === 'shape') {
+const PathRenderer: React.FC<PathRendererProps> = React.memo(({ pathData, pressureSensitivity, brushSoftness }) => {
+  if (pathData.type === 'shape' || pathData.type === 'image') {
     return <ShapeRenderer pathData={pathData} />;
   }
 
-  const svgPath = useMemo(() => pointsToSvgPath(pathData.points, pressureSensitivity), [pathData.points, pressureSensitivity]);
+  const svgPath = useMemo(() => pointsToSvgPath(pathData.points), [pathData.points]);
+  const brushOpacity = getBrushOpacity(pathData.opacity, pathData.brushType);
+  const isSelected = pathData.selected;
   
-  // For pressure-sensitive paths, we render multiple segments with varying widths
-  if (pressureSensitivity && pathData.pressureSensitive && pathData.points.length > 1) {
-    return (
-      <G>
-        {pathData.points.slice(0, -1).map((point, index) => {
-          const nextPoint = pathData.points[index + 1];
-          const pressure = point.pressure || 1;
-          const width = getStrokeWidthWithPressure(pathData.strokeWidth, pressure, true);
-          return (
-            <Line
-              key={index}
-              x1={point.x}
-              y1={point.y}
-              x2={nextPoint.x}
-              y2={nextPoint.y}
-              stroke={pathData.color}
-              strokeWidth={width}
-              strokeLinecap="round"
-              opacity={pathData.opacity}
-            />
-          );
-        })}
-      </G>
-    );
-  }
+  // Filter ID for blur effect
+  const filterId = `blur-${pathData.id}`;
+  const effectiveSoftness = brushSoftness * 3; // Scale for visible effect
+  
+  // Neon glow effect
+  const isNeon = pathData.brushType === 'neon';
+  const neonFilterId = `neon-${pathData.id}`;
 
   return (
-    <Path
-      d={svgPath}
-      stroke={pathData.color}
-      strokeWidth={pathData.strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      fill="none"
-      opacity={pathData.opacity}
-    />
+    <G>
+      {/* Blur filter definition */}
+      {effectiveSoftness > 0 && (
+        <Defs>
+          <Filter id={filterId} x="-50%" y="-50%" width="200%" height="200%">
+            <FeGaussianBlur in="SourceGraphic" stdDeviation={effectiveSoftness} />
+          </Filter>
+        </Defs>
+      )}
+      
+      {/* Neon glow filter */}
+      {isNeon && (
+        <Defs>
+          <Filter id={neonFilterId} x="-100%" y="-100%" width="300%" height="300%">
+            <FeGaussianBlur in="SourceGraphic" stdDeviation="4" />
+          </Filter>
+        </Defs>
+      )}
+
+      {/* Neon glow layer */}
+      {isNeon && (
+        <Path
+          d={svgPath}
+          stroke={pathData.color}
+          strokeWidth={pathData.strokeWidth * 2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+          opacity={brushOpacity * 0.5}
+          filter={`url(#${neonFilterId})`}
+        />
+      )}
+
+      {/* Main path */}
+      <Path
+        d={svgPath}
+        stroke={pathData.color}
+        strokeWidth={pathData.strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        fill="none"
+        opacity={brushOpacity}
+        filter={effectiveSoftness > 0 ? `url(#${filterId})` : undefined}
+      />
+
+      {/* Selection indicator */}
+      {isSelected && (
+        <Path
+          d={svgPath}
+          stroke="#007AFF"
+          strokeWidth={pathData.strokeWidth + 4}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+          opacity={0.3}
+          strokeDasharray="10,5"
+        />
+      )}
+    </G>
   );
 });
+
+// Selection box component
+interface SelectionBoxRendererProps {
+  selection: SelectionBox;
+}
+
+const SelectionBoxRenderer: React.FC<SelectionBoxRendererProps> = ({ selection }) => {
+  return (
+    <G>
+      <Rect
+        x={selection.x}
+        y={selection.y}
+        width={selection.width}
+        height={selection.height}
+        fill="rgba(0, 122, 255, 0.1)"
+        stroke="#007AFF"
+        strokeWidth={2}
+        strokeDasharray="8,4"
+      />
+      {/* Corner handles */}
+      {[
+        { x: selection.x, y: selection.y },
+        { x: selection.x + selection.width, y: selection.y },
+        { x: selection.x, y: selection.y + selection.height },
+        { x: selection.x + selection.width, y: selection.y + selection.height },
+      ].map((corner, index) => (
+        <Circle
+          key={index}
+          cx={corner.x}
+          cy={corner.y}
+          r={6}
+          fill="#FFF"
+          stroke="#007AFF"
+          strokeWidth={2}
+        />
+      ))}
+    </G>
+  );
+};
 
 export default function DrawingApp() {
   const router = useRouter();
@@ -203,6 +423,8 @@ export default function DrawingApp() {
   const [currentPoints, setCurrentPoints] = useState<PathPoint[]>([]);
   const [shapeStart, setShapeStart] = useState<PathPoint | null>(null);
   const [shapeEnd, setShapeEnd] = useState<PathPoint | null>(null);
+  const [selectionStart, setSelectionStart] = useState<PathPoint | null>(null);
+  const [selectionEnd, setSelectionEnd] = useState<PathPoint | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
 
@@ -216,6 +438,10 @@ export default function DrawingApp() {
     opacity,
     fillEnabled,
     pressureSensitivity,
+    brushSoftness,
+    brushTexture,
+    selection,
+    selectedPathIds,
     layers,
     activeLayerId,
     zoom,
@@ -223,10 +449,15 @@ export default function DrawingApp() {
     panY,
     addPath,
     addShape,
+    addImage,
     fillAtPoint,
     saveToHistory,
     setZoom,
     setPan,
+    setSelection,
+    selectPath,
+    deselectAll,
+    moveSelected,
     loadDrawings,
   } = useDrawingStore();
 
@@ -260,6 +491,12 @@ export default function DrawingApp() {
         return baseWidth * 1.5;
       case 'airbrush':
         return baseWidth * 2;
+      case 'calligraphy':
+        return baseWidth * 0.8;
+      case 'watercolor':
+        return baseWidth * 1.8;
+      case 'neon':
+        return baseWidth * 1.2;
       default:
         return baseWidth;
     }
@@ -306,6 +543,52 @@ export default function DrawingApp() {
     }
   }, [shapeStart, shapeEnd, strokeColor, strokeWidth, opacity, currentBrush, currentShape, fillEnabled, fillColor, addShape]);
 
+  // Finish selection
+  const finishSelection = useCallback(() => {
+    if (selectionStart && selectionEnd) {
+      const x = Math.min(selectionStart.x, selectionEnd.x);
+      const y = Math.min(selectionStart.y, selectionEnd.y);
+      const width = Math.abs(selectionEnd.x - selectionStart.x);
+      const height = Math.abs(selectionEnd.y - selectionStart.y);
+      
+      if (width > 10 && height > 10) {
+        setSelection({ x, y, width, height, rotation: 0 });
+        
+        // Find paths within selection
+        const activeLayer = layers.find(l => l.id === activeLayerId);
+        if (activeLayer) {
+          activeLayer.paths.forEach(path => {
+            const pathBounds = getPathBounds(path);
+            if (pathBounds && isIntersecting(pathBounds, { x, y, width, height })) {
+              selectPath(path.id);
+            }
+          });
+        }
+      }
+      
+      setSelectionStart(null);
+      setSelectionEnd(null);
+    }
+  }, [selectionStart, selectionEnd, setSelection, layers, activeLayerId, selectPath]);
+
+  const getPathBounds = (path: PathData) => {
+    if (path.points.length === 0) return null;
+    
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    path.points.forEach(p => {
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x);
+      maxY = Math.max(maxY, p.y);
+    });
+    
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  };
+
+  const isIntersecting = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) => {
+    return !(a.x + a.width < b.x || b.x + b.width < a.x || a.y + a.height < b.y || b.y + b.height < a.y);
+  };
+
   const startPath = useCallback((x: number, y: number, pressure: number = 1) => {
     saveToHistory();
     setCurrentPoints([{ x, y, pressure }]);
@@ -325,10 +608,24 @@ export default function DrawingApp() {
     setShapeEnd({ x, y });
   }, []);
 
+  const startSelection = useCallback((x: number, y: number) => {
+    deselectAll();
+    setSelectionStart({ x, y });
+    setSelectionEnd({ x, y });
+  }, [deselectAll]);
+
+  const updateSelection = useCallback((x: number, y: number) => {
+    setSelectionEnd({ x, y });
+  }, []);
+
   const handleFill = useCallback((x: number, y: number) => {
     saveToHistory();
     fillAtPoint(x, y, fillColor);
   }, [saveToHistory, fillAtPoint, fillColor]);
+
+  const handleMoveSelected = useCallback((dx: number, dy: number) => {
+    moveSelected(dx, dy);
+  }, [moveSelected]);
 
   // Drawing gesture
   const drawGesture = Gesture.Pan()
@@ -337,7 +634,6 @@ export default function DrawingApp() {
     .onBegin((event) => {
       const x = (event.x - translateX.value) / scale.value;
       const y = (event.y - translateY.value) / scale.value;
-      // Get pressure from event if available (Apple Pencil, etc.)
       const pressure = (event as any).pressure || 1;
       
       if (currentTool === 'brush' || currentTool === 'eraser') {
@@ -348,6 +644,21 @@ export default function DrawingApp() {
         runOnJS(startShape)(x, y);
       } else if (currentTool === 'fill') {
         runOnJS(handleFill)(x, y);
+      } else if (currentTool === 'select') {
+        if (selection && selectedPathIds.length > 0) {
+          // Check if clicking inside selection to move
+          if (x >= selection.x && x <= selection.x + selection.width &&
+              y >= selection.y && y <= selection.y + selection.height) {
+            isDrawing.value = true;
+            // Store initial position for move
+          } else {
+            isDrawing.value = true;
+            runOnJS(startSelection)(x, y);
+          }
+        } else {
+          isDrawing.value = true;
+          runOnJS(startSelection)(x, y);
+        }
       }
     })
     .onUpdate((event) => {
@@ -359,6 +670,13 @@ export default function DrawingApp() {
         runOnJS(updatePath)(x, y, pressure);
       } else if (currentTool === 'shape' && isDrawing.value) {
         runOnJS(updateShape)(x, y);
+      } else if (currentTool === 'select' && isDrawing.value) {
+        if (selectionStart) {
+          runOnJS(updateSelection)(x, y);
+        } else if (selection && selectedPathIds.length > 0) {
+          // Moving selected items
+          runOnJS(handleMoveSelected)(event.translationX / scale.value, event.translationY / scale.value);
+        }
       }
     })
     .onEnd(() => {
@@ -368,6 +686,8 @@ export default function DrawingApp() {
           runOnJS(finishPath)();
         } else if (currentTool === 'shape') {
           runOnJS(finishShape)();
+        } else if (currentTool === 'select') {
+          runOnJS(finishSelection)();
         }
       }
     });
@@ -423,7 +743,6 @@ export default function DrawingApp() {
           format: 'png',
           quality: 1,
         });
-        // Convert uri to base64
         const response = await fetch(uri);
         const blob = await response.blob();
         return new Promise((resolve) => {
@@ -454,6 +773,26 @@ export default function DrawingApp() {
     router.push('/gallery');
   };
 
+  const handleImagePicked = (uri: string, base64: string, width: number, height: number) => {
+    saveToHistory();
+    const imageData: PathData = {
+      id: Date.now().toString(),
+      type: 'image',
+      points: [{ x: 50, y: 50 }],
+      color: '#000000',
+      strokeWidth: 0,
+      opacity: 1,
+      brushType: 'brush',
+      isEraser: false,
+      imageUri: uri,
+      imageBase64: base64,
+      width: Math.min(width, CANVAS_WIDTH - 100),
+      height: Math.min(height, CANVAS_HEIGHT - 100),
+      rotation: 0,
+    };
+    addImage(imageData);
+  };
+
   // Current shape preview
   const renderShapePreview = () => {
     if (!shapeStart || !shapeEnd || currentTool !== 'shape') return null;
@@ -473,6 +812,29 @@ export default function DrawingApp() {
     };
 
     return <ShapeRenderer pathData={previewPath} />;
+  };
+
+  // Selection preview
+  const renderSelectionPreview = () => {
+    if (!selectionStart || !selectionEnd || currentTool !== 'select') return null;
+
+    const x = Math.min(selectionStart.x, selectionEnd.x);
+    const y = Math.min(selectionStart.y, selectionEnd.y);
+    const width = Math.abs(selectionEnd.x - selectionStart.x);
+    const height = Math.abs(selectionEnd.y - selectionStart.y);
+
+    return (
+      <Rect
+        x={x}
+        y={y}
+        width={width}
+        height={height}
+        fill="rgba(0, 122, 255, 0.1)"
+        stroke="#007AFF"
+        strokeWidth={1}
+        strokeDasharray="5,5"
+      />
+    );
   };
 
   return (
@@ -498,6 +860,7 @@ export default function DrawingApp() {
                             key={pathData.id} 
                             pathData={pathData} 
                             pressureSensitivity={pressureSensitivity}
+                            brushSoftness={brushSoftness}
                           />
                         ))}
                       </G>
@@ -513,12 +876,20 @@ export default function DrawingApp() {
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       fill="none"
-                      opacity={currentTool === 'eraser' ? 0.5 : opacity}
+                      opacity={currentTool === 'eraser' ? 0.5 : getBrushOpacity(opacity, currentBrush)}
                     />
                   )}
 
                   {/* Shape preview */}
                   {renderShapePreview()}
+
+                  {/* Selection preview */}
+                  {renderSelectionPreview()}
+
+                  {/* Active selection box */}
+                  {selection && selectedPathIds.length > 0 && (
+                    <SelectionBoxRenderer selection={selection} />
+                  )}
                 </Svg>
               </View>
             </Animated.View>
@@ -530,6 +901,7 @@ export default function DrawingApp() {
           onSave={handleSave}
           onExport={handleExport}
           onGallery={handleGallery}
+          onImagePicked={handleImagePicked}
         />
 
         {/* Export Modal */}
