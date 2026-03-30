@@ -1,22 +1,60 @@
 import { create } from 'zustand';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
+
+// Web storage fallback
+const webStorage = {
+  getItem: async (key: string): Promise<string | null> => {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem: async (key: string, value: string): Promise<void> => {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      console.error('Error saving to localStorage');
+    }
+  },
+  removeItem: async (key: string): Promise<void> => {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      console.error('Error removing from localStorage');
+    }
+  },
+};
+
+// Use web storage on web platform, AsyncStorage on native
+const storage = Platform.OS === 'web' ? webStorage : AsyncStorage;
 
 export type BrushType = 'pencil' | 'brush' | 'marker' | 'airbrush';
-export type ToolType = 'brush' | 'eraser';
+export type ToolType = 'brush' | 'eraser' | 'shape' | 'fill';
+export type ShapeType = 'rectangle' | 'circle' | 'line' | 'triangle';
 
 export interface PathPoint {
   x: number;
   y: number;
+  pressure?: number; // 0-1 for stylus pressure
 }
 
 export interface PathData {
   id: string;
+  type: 'path' | 'shape';
   points: PathPoint[];
   color: string;
   strokeWidth: number;
   opacity: number;
   brushType: BrushType;
   isEraser: boolean;
+  // Shape specific
+  shapeType?: ShapeType;
+  filled?: boolean;
+  fillColor?: string;
+  // Pressure sensitivity
+  pressureSensitive?: boolean;
 }
 
 export interface Layer {
@@ -43,11 +81,15 @@ interface DrawingState {
   // Tools
   currentTool: ToolType;
   currentBrush: BrushType;
+  currentShape: ShapeType;
   
   // Drawing properties
   strokeColor: string;
+  fillColor: string;
   strokeWidth: number;
   opacity: number;
+  fillEnabled: boolean;
+  pressureSensitivity: boolean;
   
   // Layers
   layers: Layer[];
@@ -73,11 +115,17 @@ interface DrawingState {
   // Actions
   setTool: (tool: ToolType) => void;
   setBrush: (brush: BrushType) => void;
+  setShape: (shape: ShapeType) => void;
   setStrokeColor: (color: string) => void;
+  setFillColor: (color: string) => void;
   setStrokeWidth: (width: number) => void;
   setOpacity: (opacity: number) => void;
+  setFillEnabled: (enabled: boolean) => void;
+  setPressureSensitivity: (enabled: boolean) => void;
   
   addPath: (pathData: PathData) => void;
+  addShape: (shapeData: PathData) => void;
+  fillAtPoint: (x: number, y: number, color: string) => void;
   clearCanvas: () => void;
   
   addLayer: () => void;
@@ -127,9 +175,13 @@ export const useDrawingStore = create<DrawingState>((set, get) => ({
   // Initial state
   currentTool: 'brush',
   currentBrush: 'pencil',
+  currentShape: 'rectangle',
   strokeColor: '#000000',
+  fillColor: '#FFFFFF',
   strokeWidth: 4,
   opacity: 1,
+  fillEnabled: false,
+  pressureSensitivity: true,
   layers: [initialLayer],
   activeLayerId: initialLayer.id,
   history: [[initialLayer]],
@@ -145,12 +197,19 @@ export const useDrawingStore = create<DrawingState>((set, get) => ({
   // Tool actions
   setTool: (tool) => set({ currentTool: tool }),
   setBrush: (brush) => set({ currentBrush: brush }),
+  setShape: (shape) => set({ currentShape: shape }),
   setStrokeColor: (color) => {
     set({ strokeColor: color });
     get().addRecentColor(color);
   },
+  setFillColor: (color) => {
+    set({ fillColor: color });
+    get().addRecentColor(color);
+  },
   setStrokeWidth: (width) => set({ strokeWidth: width }),
   setOpacity: (opacity) => set({ opacity: opacity }),
+  setFillEnabled: (enabled) => set({ fillEnabled: enabled }),
+  setPressureSensitivity: (enabled) => set({ pressureSensitivity: enabled }),
 
   // Path actions
   addPath: (pathData) => {
@@ -160,6 +219,49 @@ export const useDrawingStore = create<DrawingState>((set, get) => ({
         return {
           ...layer,
           paths: [...layer.paths, pathData],
+        };
+      }
+      return layer;
+    });
+    set({ layers: updatedLayers });
+  },
+
+  addShape: (shapeData) => {
+    const { layers, activeLayerId } = get();
+    const updatedLayers = layers.map(layer => {
+      if (layer.id === activeLayerId && !layer.locked) {
+        return {
+          ...layer,
+          paths: [...layer.paths, shapeData],
+        };
+      }
+      return layer;
+    });
+    set({ layers: updatedLayers });
+  },
+
+  fillAtPoint: (x, y, color) => {
+    // Create a fill shape at the point - simplified flood fill
+    const { layers, activeLayerId, opacity } = get();
+    const fillPath: PathData = {
+      id: Date.now().toString(),
+      type: 'shape',
+      points: [{ x, y }],
+      color: color,
+      strokeWidth: 0,
+      opacity: opacity,
+      brushType: 'brush',
+      isEraser: false,
+      shapeType: 'circle',
+      filled: true,
+      fillColor: color,
+    };
+    
+    const updatedLayers = layers.map(layer => {
+      if (layer.id === activeLayerId && !layer.locked) {
+        return {
+          ...layer,
+          paths: [...layer.paths, fillPath],
         };
       }
       return layer;
@@ -342,7 +444,7 @@ export const useDrawingStore = create<DrawingState>((set, get) => ({
     }
 
     set({ drawings: updatedDrawings, currentDrawingId: drawingId });
-    await AsyncStorage.setItem('drawings', JSON.stringify(updatedDrawings));
+    await storage.setItem('drawings', JSON.stringify(updatedDrawings));
   },
 
   loadDrawing: (id) => {
@@ -367,12 +469,12 @@ export const useDrawingStore = create<DrawingState>((set, get) => ({
       drawings: updatedDrawings,
       currentDrawingId: currentDrawingId === id ? null : currentDrawingId,
     });
-    await AsyncStorage.setItem('drawings', JSON.stringify(updatedDrawings));
+    await storage.setItem('drawings', JSON.stringify(updatedDrawings));
   },
 
   loadDrawings: async () => {
     try {
-      const data = await AsyncStorage.getItem('drawings');
+      const data = await storage.getItem('drawings');
       if (data) {
         set({ drawings: JSON.parse(data) });
       }

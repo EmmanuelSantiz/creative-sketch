@@ -21,6 +21,7 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 interface ColorPickerProps {
   onClose: () => void;
+  colorType?: 'stroke' | 'fill';
 }
 
 const PRESET_COLORS = [
@@ -41,11 +42,13 @@ const PRESET_COLORS = [
   '#FFB6C1', '#FFDAB9', '#E6E6FA', '#B0E0E6', '#98FB98', '#FFFACD',
 ];
 
-export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
+export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose, colorType = 'stroke' }) => {
   const {
     strokeColor,
+    fillColor,
     opacity,
     setStrokeColor,
+    setFillColor,
     setOpacity,
     recentColors,
     customPalette,
@@ -53,9 +56,12 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
     removeFromPalette,
   } = useDrawingStore();
 
-  const [hexInput, setHexInput] = useState(strokeColor);
-  const [rgbValues, setRgbValues] = useState(() => hexToRgb(strokeColor));
-  const [hslValues, setHslValues] = useState(() => hexToHsl(strokeColor));
+  const currentColor = colorType === 'fill' ? fillColor : strokeColor;
+  const setCurrentColor = colorType === 'fill' ? setFillColor : setStrokeColor;
+
+  const [hexInput, setHexInput] = useState(currentColor);
+  const [rgbValues, setRgbValues] = useState(() => hexToRgb(currentColor));
+  const [hslValues, setHslValues] = useState(() => hexToHsl(currentColor));
   const [activeTab, setActiveTab] = useState<'palette' | 'custom' | 'recent'>('palette');
 
   function hexToRgb(hex: string): { r: number; g: number; b: number } {
@@ -148,7 +154,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
   }
 
   const handleColorSelect = (color: string) => {
-    setStrokeColor(color);
+    setCurrentColor(color);
     setHexInput(color);
     setRgbValues(hexToRgb(color));
     setHslValues(hexToHsl(color));
@@ -160,7 +166,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
     setHexInput(hex);
 
     if (/^#[0-9A-F]{6}$/i.test(hex)) {
-      setStrokeColor(hex);
+      setCurrentColor(hex);
       setRgbValues(hexToRgb(hex));
       setHslValues(hexToHsl(hex));
     }
@@ -172,7 +178,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
     setRgbValues(newRgb);
 
     const hex = rgbToHex(newRgb.r, newRgb.g, newRgb.b);
-    setStrokeColor(hex);
+    setCurrentColor(hex);
     setHexInput(hex);
     setHslValues(hexToHsl(hex));
   };
@@ -184,7 +190,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
     setHslValues(newHsl);
 
     const hex = hslToHex(newHsl.h, newHsl.s, newHsl.l);
-    setStrokeColor(hex);
+    setCurrentColor(hex);
     setHexInput(hex);
     setRgbValues(hexToRgb(hex));
   };
@@ -194,7 +200,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
       <View style={styles.container}>
         {/* Header */}
         <View style={styles.header}>
-          <Text style={styles.title}>Selector de Color</Text>
+          <Text style={styles.title}>{colorType === 'fill' ? 'Color de Relleno' : 'Color de Trazo'}</Text>
           <TouchableOpacity onPress={onClose} style={styles.closeButton}>
             <Ionicons name="close" size={24} color="#333" />
           </TouchableOpacity>
@@ -202,10 +208,10 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ onClose }) => {
 
         {/* Preview */}
         <View style={styles.previewContainer}>
-          <View style={[styles.colorPreview, { backgroundColor: strokeColor, opacity }]} />
+          <View style={[styles.colorPreview, { backgroundColor: currentColor, opacity }]} />
           <View style={styles.previewInfo}>
             <Text style={styles.previewLabel}>Color Actual</Text>
-            <Text style={styles.previewHex}>{strokeColor}</Text>
+            <Text style={styles.previewHex}>{currentColor}</Text>
           </View>
         </View>
 

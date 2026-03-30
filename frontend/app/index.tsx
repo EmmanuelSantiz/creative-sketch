@@ -1,15 +1,14 @@
-import React, { useRef, useState, useCallback, useEffect } from 'react';
+import React, { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import {
   View,
   StyleSheet,
   Dimensions,
   StatusBar,
   Platform,
-  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import Svg, { Path, G, Rect } from 'react-native-svg';
+import Svg, { Path, G, Rect, Circle, Line, Polygon } from 'react-native-svg';
 import {
   Gesture,
   GestureDetector,
@@ -20,7 +19,7 @@ import Animated, {
   useAnimatedStyle,
   runOnJS,
 } from 'react-native-reanimated';
-import { useDrawingStore, PathData, BrushType, PathPoint } from '../src/stores/drawingStore';
+import { useDrawingStore, PathData, BrushType, PathPoint, ShapeType } from '../src/stores/drawingStore';
 import Toolbar from '../src/components/Toolbar';
 import ExportModal from '../src/components/ExportModal';
 import SaveModal from '../src/components/SaveModal';
@@ -30,7 +29,8 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const CANVAS_WIDTH = SCREEN_WIDTH;
 const CANVAS_HEIGHT = SCREEN_HEIGHT - (Platform.OS === 'ios' ? 220 : 180);
 
-const pointsToSvgPath = (points: PathPoint[]): string => {
+// Convert points to SVG path with pressure sensitivity
+const pointsToSvgPath = (points: PathPoint[], pressureSensitive: boolean = false): string => {
   if (points.length === 0) return '';
   if (points.length === 1) {
     return `M ${points[0].x} ${points[0].y} L ${points[0].x} ${points[0].y}`;
@@ -52,25 +52,178 @@ const pointsToSvgPath = (points: PathPoint[]): string => {
   return path;
 };
 
+// Calculate stroke width based on pressure
+const getStrokeWidthWithPressure = (baseWidth: number, pressure: number = 1, enabled: boolean = true): number => {
+  if (!enabled) return baseWidth;
+  // Pressure affects stroke width: 0.3x to 1.5x of base width
+  return baseWidth * (0.3 + pressure * 1.2);
+};
+
+// Render shape based on type
+interface ShapeRendererProps {
+  pathData: PathData;
+}
+
+const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(({ pathData }) => {
+  if (pathData.type !== 'shape' || !pathData.shapeType || pathData.points.length < 2) {
+    return null;
+  }
+
+  const start = pathData.points[0];
+  const end = pathData.points[pathData.points.length - 1];
+  const fillColor = pathData.filled ? pathData.fillColor || pathData.color : 'none';
+  const strokeColor = pathData.color;
+  const strokeWidth = pathData.strokeWidth;
+
+  switch (pathData.shapeType) {
+    case 'rectangle':
+      const rectX = Math.min(start.x, end.x);
+      const rectY = Math.min(start.y, end.y);
+      const rectWidth = Math.abs(end.x - start.x);
+      const rectHeight = Math.abs(end.y - start.y);
+      return (
+        <Rect
+          x={rectX}
+          y={rectY}
+          width={rectWidth}
+          height={rectHeight}
+          fill={fillColor}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          opacity={pathData.opacity}
+        />
+      );
+
+    case 'circle':
+      const centerX = (start.x + end.x) / 2;
+      const centerY = (start.y + end.y) / 2;
+      const radiusX = Math.abs(end.x - start.x) / 2;
+      const radiusY = Math.abs(end.y - start.y) / 2;
+      const radius = Math.max(radiusX, radiusY);
+      return (
+        <Circle
+          cx={centerX}
+          cy={centerY}
+          r={radius}
+          fill={fillColor}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          opacity={pathData.opacity}
+        />
+      );
+
+    case 'line':
+      return (
+        <Line
+          x1={start.x}
+          y1={start.y}
+          x2={end.x}
+          y2={end.y}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          opacity={pathData.opacity}
+        />
+      );
+
+    case 'triangle':
+      const triMidX = (start.x + end.x) / 2;
+      const triPoints = `${triMidX},${start.y} ${start.x},${end.y} ${end.x},${end.y}`;
+      return (
+        <Polygon
+          points={triPoints}
+          fill={fillColor}
+          stroke={strokeColor}
+          strokeWidth={strokeWidth}
+          strokeLinejoin="round"
+          opacity={pathData.opacity}
+        />
+      );
+
+    default:
+      return null;
+  }
+});
+
+// Optimized path renderer with memoization
+interface PathRendererProps {
+  pathData: PathData;
+  pressureSensitivity: boolean;
+}
+
+const PathRenderer: React.FC<PathRendererProps> = React.memo(({ pathData, pressureSensitivity }) => {
+  if (pathData.type === 'shape') {
+    return <ShapeRenderer pathData={pathData} />;
+  }
+
+  const svgPath = useMemo(() => pointsToSvgPath(pathData.points, pressureSensitivity), [pathData.points, pressureSensitivity]);
+  
+  // For pressure-sensitive paths, we render multiple segments with varying widths
+  if (pressureSensitivity && pathData.pressureSensitive && pathData.points.length > 1) {
+    return (
+      <G>
+        {pathData.points.slice(0, -1).map((point, index) => {
+          const nextPoint = pathData.points[index + 1];
+          const pressure = point.pressure || 1;
+          const width = getStrokeWidthWithPressure(pathData.strokeWidth, pressure, true);
+          return (
+            <Line
+              key={index}
+              x1={point.x}
+              y1={point.y}
+              x2={nextPoint.x}
+              y2={nextPoint.y}
+              stroke={pathData.color}
+              strokeWidth={width}
+              strokeLinecap="round"
+              opacity={pathData.opacity}
+            />
+          );
+        })}
+      </G>
+    );
+  }
+
+  return (
+    <Path
+      d={svgPath}
+      stroke={pathData.color}
+      strokeWidth={pathData.strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      fill="none"
+      opacity={pathData.opacity}
+    />
+  );
+});
+
 export default function DrawingApp() {
   const router = useRouter();
   const canvasRef = useRef<View>(null);
   const [currentPoints, setCurrentPoints] = useState<PathPoint[]>([]);
+  const [shapeStart, setShapeStart] = useState<PathPoint | null>(null);
+  const [shapeEnd, setShapeEnd] = useState<PathPoint | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
 
   const {
     currentTool,
     currentBrush,
+    currentShape,
     strokeColor,
+    fillColor,
     strokeWidth,
     opacity,
+    fillEnabled,
+    pressureSensitivity,
     layers,
     activeLayerId,
     zoom,
     panX,
     panY,
     addPath,
+    addShape,
+    fillAtPoint,
     saveToHistory,
     setZoom,
     setPan,
@@ -112,54 +265,110 @@ export default function DrawingApp() {
     }
   };
 
+  // Finish drawing path
   const finishPath = useCallback(() => {
     if (currentPoints.length > 0) {
       const pathData: PathData = {
         id: Date.now().toString(),
+        type: 'path',
         points: [...currentPoints],
         color: currentTool === 'eraser' ? '#FFFFFF' : strokeColor,
         strokeWidth: currentTool === 'eraser' ? strokeWidth * 2 : getBrushWidth(currentBrush, strokeWidth),
         opacity: currentTool === 'eraser' ? 1 : opacity,
         brushType: currentBrush,
         isEraser: currentTool === 'eraser',
+        pressureSensitive: pressureSensitivity,
       };
       addPath(pathData);
       setCurrentPoints([]);
     }
-  }, [currentPoints, strokeColor, strokeWidth, opacity, currentBrush, currentTool, addPath]);
+  }, [currentPoints, strokeColor, strokeWidth, opacity, currentBrush, currentTool, addPath, pressureSensitivity]);
 
-  const startPath = useCallback((x: number, y: number) => {
+  // Finish drawing shape
+  const finishShape = useCallback(() => {
+    if (shapeStart && shapeEnd) {
+      const shapeData: PathData = {
+        id: Date.now().toString(),
+        type: 'shape',
+        points: [shapeStart, shapeEnd],
+        color: strokeColor,
+        strokeWidth: strokeWidth,
+        opacity: opacity,
+        brushType: currentBrush,
+        isEraser: false,
+        shapeType: currentShape,
+        filled: fillEnabled,
+        fillColor: fillColor,
+      };
+      addShape(shapeData);
+      setShapeStart(null);
+      setShapeEnd(null);
+    }
+  }, [shapeStart, shapeEnd, strokeColor, strokeWidth, opacity, currentBrush, currentShape, fillEnabled, fillColor, addShape]);
+
+  const startPath = useCallback((x: number, y: number, pressure: number = 1) => {
     saveToHistory();
-    setCurrentPoints([{ x, y }]);
+    setCurrentPoints([{ x, y, pressure }]);
   }, [saveToHistory]);
 
-  const updatePath = useCallback((x: number, y: number) => {
-    setCurrentPoints(prev => [...prev, { x, y }]);
+  const updatePath = useCallback((x: number, y: number, pressure: number = 1) => {
+    setCurrentPoints(prev => [...prev, { x, y, pressure }]);
   }, []);
+
+  const startShape = useCallback((x: number, y: number) => {
+    saveToHistory();
+    setShapeStart({ x, y });
+    setShapeEnd({ x, y });
+  }, [saveToHistory]);
+
+  const updateShape = useCallback((x: number, y: number) => {
+    setShapeEnd({ x, y });
+  }, []);
+
+  const handleFill = useCallback((x: number, y: number) => {
+    saveToHistory();
+    fillAtPoint(x, y, fillColor);
+  }, [saveToHistory, fillAtPoint, fillColor]);
 
   // Drawing gesture
   const drawGesture = Gesture.Pan()
     .minPointers(1)
     .maxPointers(1)
     .onBegin((event) => {
+      const x = (event.x - translateX.value) / scale.value;
+      const y = (event.y - translateY.value) / scale.value;
+      // Get pressure from event if available (Apple Pencil, etc.)
+      const pressure = (event as any).pressure || 1;
+      
       if (currentTool === 'brush' || currentTool === 'eraser') {
-        const x = (event.x - translateX.value) / scale.value;
-        const y = (event.y - translateY.value) / scale.value;
         isDrawing.value = true;
-        runOnJS(startPath)(x, y);
+        runOnJS(startPath)(x, y, pressure);
+      } else if (currentTool === 'shape') {
+        isDrawing.value = true;
+        runOnJS(startShape)(x, y);
+      } else if (currentTool === 'fill') {
+        runOnJS(handleFill)(x, y);
       }
     })
     .onUpdate((event) => {
+      const x = (event.x - translateX.value) / scale.value;
+      const y = (event.y - translateY.value) / scale.value;
+      const pressure = (event as any).pressure || 1;
+      
       if ((currentTool === 'brush' || currentTool === 'eraser') && isDrawing.value) {
-        const x = (event.x - translateX.value) / scale.value;
-        const y = (event.y - translateY.value) / scale.value;
-        runOnJS(updatePath)(x, y);
+        runOnJS(updatePath)(x, y, pressure);
+      } else if (currentTool === 'shape' && isDrawing.value) {
+        runOnJS(updateShape)(x, y);
       }
     })
     .onEnd(() => {
       if (isDrawing.value) {
         isDrawing.value = false;
-        runOnJS(finishPath)();
+        if (currentTool === 'brush' || currentTool === 'eraser') {
+          runOnJS(finishPath)();
+        } else if (currentTool === 'shape') {
+          runOnJS(finishShape)();
+        }
       }
     });
 
@@ -245,6 +454,27 @@ export default function DrawingApp() {
     router.push('/gallery');
   };
 
+  // Current shape preview
+  const renderShapePreview = () => {
+    if (!shapeStart || !shapeEnd || currentTool !== 'shape') return null;
+
+    const previewPath: PathData = {
+      id: 'preview',
+      type: 'shape',
+      points: [shapeStart, shapeEnd],
+      color: strokeColor,
+      strokeWidth: strokeWidth,
+      opacity: opacity * 0.5,
+      brushType: currentBrush,
+      isEraser: false,
+      shapeType: currentShape,
+      filled: fillEnabled,
+      fillColor: fillColor,
+    };
+
+    return <ShapeRenderer pathData={previewPath} />;
+  };
+
   return (
     <GestureHandlerRootView style={styles.container}>
       <SafeAreaView style={styles.safeArea} edges={['top']}>
@@ -264,15 +494,10 @@ export default function DrawingApp() {
                     layer.visible && (
                       <G key={layer.id} opacity={layer.opacity}>
                         {layer.paths.map((pathData) => (
-                          <Path
-                            key={pathData.id}
-                            d={pointsToSvgPath(pathData.points)}
-                            stroke={pathData.color}
-                            strokeWidth={pathData.strokeWidth}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            fill="none"
-                            opacity={pathData.opacity}
+                          <PathRenderer 
+                            key={pathData.id} 
+                            pathData={pathData} 
+                            pressureSensitivity={pressureSensitivity}
                           />
                         ))}
                       </G>
@@ -291,6 +516,9 @@ export default function DrawingApp() {
                       opacity={currentTool === 'eraser' ? 0.5 : opacity}
                     />
                   )}
+
+                  {/* Shape preview */}
+                  {renderShapePreview()}
                 </Svg>
               </View>
             </Animated.View>
